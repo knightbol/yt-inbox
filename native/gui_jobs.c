@@ -21,7 +21,6 @@
 #define WORKER_FLAG "--yt-inbox-gui-worker"
 #define WORKER_LOCK 3
 #define WORKER_CONTROL 4
-#define LOG_LIMIT (64U * 1024U)
 
 struct GuiJobs {
     unsigned references;
@@ -47,25 +46,22 @@ struct GuiJob {
     GuiJobs *owner;
     GSubprocess *process;
     GCancellable *reads;
-    GtkWidget *panel, *status, *progress, *cancel, *text;
-    GString *log;
-    char playback[256];
+    char *diagnostic;
+    GuiDownloadProgress progress;
     GuiJobDone callback;
     gpointer callback_data;
-    pid_t pid;
     int control;
     int exit_status;
     unsigned streams;
-    guint tick, drain_timeout;
-    gint64 cancelled_at;
-    gboolean cancelled, waited, finished, destroyed, determinate;
+    guint force_timeout, drain_timeout;
+    gboolean cancelled, waited, finished;
 };
 
 typedef struct {
     GuiJob *job;
     GInputStream *stream;
     GString *line;
-    gboolean truncated;
+    gboolean stderr_stream, truncated;
 } JobRead;
 
 static GuiJob *job_ref(GuiJob *job)
@@ -82,9 +78,7 @@ void gui_job_unref(GuiJob *job)
         close(job->control);
     g_clear_object(&job->process);
     g_clear_object(&job->reads);
-    if (job->panel)
-        g_object_unref(job->panel);
-    g_string_free(job->log, TRUE);
+    free(job->diagnostic);
     g_free(job);
 }
 
@@ -140,91 +134,34 @@ static void terminate_descendants(pid_t parent, int signo)
     signal_descendants(parent, signo, 0, &budget);
 }
 
-static void panel_destroyed(GtkWidget *widget, gpointer data)
+/* The worker emits its final error on stderr. Keep only the last nonempty line;
+ * downloads send their percentage on stdout. Neither stream needs a GUI log. */
+static void set_diagnostic(GuiJob *job, const char *line)
 {
-    (void)widget;
-    ((GuiJob *)data)->destroyed = TRUE;
+    char *plain = clean_text(line);
+    if (*g_strstrip(plain)) {
+        free(job->diagnostic);
+        job->diagnostic = plain;
+    } else
+        free(plain);
 }
 
-static void append_log(GuiJob *job, const char *bytes, gsize length)
+static void output_line(JobRead *read)
 {
-    gchar *valid = g_utf8_make_valid(bytes, (gssize)length);
-    /* GtkTextView is not a terminal. Keep line breaks, remove other controls. */
-    for (char *p = valid; *p; p++)
-        if ((unsigned char)*p < 32 && *p != '\n' && *p != '\t')
-            *p = ' ';
-    g_string_append(job->log, valid);
-    g_free(valid);
-    if (job->log->len > LOG_LIMIT) {
-        gsize cut = job->log->len - LOG_LIMIT;
-        while (cut < job->log->len && ((unsigned char)job->log->str[cut] & 0xc0) == 0x80)
-            cut++;
-        g_string_erase(job->log, 0, (gssize)cut);
-    }
-    if (!job->destroyed) {
-        GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(job->text));
-        gtk_text_buffer_set_text(buffer, job->log->str, (gint)job->log->len);
-        GtkTextIter end;
-        gtk_text_buffer_get_end_iter(buffer, &end);
-        gtk_text_view_scroll_to_iter(GTK_TEXT_VIEW(job->text), &end, 0.0, FALSE, 0, 0);
-    }
-}
-
-static gboolean progress_line(GuiJob *job, const char *line)
-{
-    const char *marker = strstr(line, "YT_INBOX_PROGRESS:");
-    if (!marker)
-        return FALSE;
-    if (job->destroyed)
-        return TRUE;
-    char *end;
-    double progress = g_ascii_strtod(marker + strlen("YT_INBOX_PROGRESS:"), &end);
-    if (*end != '%' || !(progress >= 0 && progress <= 100))
-        return TRUE;
-    job->determinate = TRUE;
-    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(job->progress), progress / 100.0);
-    char label[32];
-    snprintf(label, sizeof label, "%.1f%%", progress);
-    gtk_progress_bar_set_text(GTK_PROGRESS_BAR(job->progress), label);
-    return TRUE;
-}
-
-static void output_line(GuiJob *job, const char *line)
-{
-    const char *marker = strstr(line, "YT_INBOX_PLAYBACK:");
-    if (marker) {
-        App parser = {0};
-        Json *status = json_parse(&parser, marker + strlen("YT_INBOX_PLAYBACK:"));
-        char label[sizeof job->playback] = "Playback status unavailable";
-        if (status && !strcmp(jstr(status, "event"), "adjusting"))
-            snprintf(label, sizeof label, "Adjusting playback quality…");
-        else if (status && !strcmp(jstr(status, "event"), "status")) {
-            int height = json_object_get_int(jget(status, "height"));
-            const char *codec = jstr(status, "codec"), *decoder = jstr(status, "hwdec");
-            const char *name = !strcmp(codec, "h264") || !strcmp(codec, "avc1")   ? "H264"
-                               : !strcmp(codec, "vp9")                            ? "VP9"
-                               : !strcmp(codec, "av1")                            ? "AV1"
-                               : !strcmp(codec, "hevc") || !strcmp(codec, "h265") ? "H265"
-                                                                                  : "video";
-            const char *decoding = !strcmp(decoder, "no")                     ? "software decoding"
-                                   : !*decoder || !strcmp(decoder, "unknown") ? "decoder unknown"
-                                                                              : "hardware decoding";
-            if (height > 0 && height <= 16384)
-                snprintf(label, sizeof label, "%dp %s, %s", height, name, decoding);
-        }
-        json_object_put(status);
-        if (strcmp(job->playback, label)) {
-            g_strlcpy(job->playback, label, sizeof job->playback);
-            append_log(job, label, strlen(label));
-            append_log(job, "\n", 1);
-            if (!job->destroyed && !job->cancelled)
-                gtk_label_set_text(GTK_LABEL(job->status), label);
-        }
-        return;
-    }
-    if (!progress_line(job, line) && *line) {
-        append_log(job, line, strlen(line));
-        append_log(job, "\n", 1);
+    GuiJob *job = read->job;
+    const char *line = read->line->str;
+    if (read->stderr_stream) {
+        const char prefix[] = "YouTube Inbox: ";
+        set_diagnostic(job, g_str_has_prefix(line, prefix) ? line + sizeof prefix - 1 : line);
+    } else if (job->progress && !job->cancelled) {
+        const char prefix[] = "YT_INBOX_PROGRESS:";
+        if (!g_str_has_prefix(line, prefix))
+            return;
+        char *end;
+        const char *number = line + sizeof prefix - 1;
+        double percent = g_ascii_strtod(number, &end);
+        if (end != number && *end == '%' && percent >= 0 && percent <= 100)
+            job->progress(percent, job->callback_data);
     }
 }
 
@@ -241,7 +178,7 @@ static void read_job_output(GObject *source, GAsyncResult *result, gpointer data
     if (length) {
         for (gsize i = 0; i < length; i++) {
             if (text[i] == '\n' || text[i] == '\r') {
-                output_line(job, read->line->str);
+                output_line(read);
                 g_string_truncate(read->line, 0);
                 read->truncated = FALSE;
             } else if (!read->truncated) {
@@ -259,8 +196,7 @@ static void read_job_output(GObject *source, GAsyncResult *result, gpointer data
         return;
     }
     if (error && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
-        append_log(job, error->message, strlen(error->message));
-        append_log(job, "\n", 1);
+        set_diagnostic(job, error->message);
         if (!job->exit_status)
             job->exit_status = 1;
     }
@@ -268,7 +204,7 @@ static void read_job_output(GObject *source, GAsyncResult *result, gpointer data
     if (bytes)
         g_bytes_unref(bytes);
     if (read->line->len)
-        output_line(job, read->line->str);
+        output_line(read);
     g_input_stream_close(read->stream, NULL, NULL);
     g_string_free(read->line, TRUE);
     g_free(read);
@@ -293,7 +229,7 @@ static void child_reaped(GObject *source, GAsyncResult *result, gpointer data)
     GError *error = NULL;
     if (!g_subprocess_wait_finish(G_SUBPROCESS(source), result, &error)) {
         job->exit_status = 1;
-        append_log(job, error->message, strlen(error->message));
+        set_diagnostic(job, error->message);
         g_clear_error(&error);
     } else if (g_subprocess_get_if_signaled(job->process))
         job->exit_status = 128 + g_subprocess_get_term_sig(job->process);
@@ -311,18 +247,13 @@ static void child_reaped(GObject *source, GAsyncResult *result, gpointer data)
     gui_job_unref(job);
 }
 
-static gboolean job_tick(gpointer data)
+static gboolean force_if_running(gpointer data)
 {
     GuiJob *job = data;
-    if (!job->destroyed && !job->determinate)
-        gtk_progress_bar_pulse(GTK_PROGRESS_BAR(job->progress));
-    if (job->cancelled && !job->waited &&
-        g_get_monotonic_time() - job->cancelled_at > 30 * G_USEC_PER_SEC) {
-        /* The worker's watchdog has already killed its own descendants. GIO
-         * tracks the actual child; do not rediscover a potentially reused PID. */
+    job->force_timeout = 0;
+    if (!job->waited)
         g_subprocess_force_exit(job->process);
-    }
-    return G_SOURCE_CONTINUE;
+    return G_SOURCE_REMOVE;
 }
 
 void gui_job_cancel(GuiJob *job)
@@ -330,20 +261,11 @@ void gui_job_cancel(GuiJob *job)
     if (!job || job->finished || job->waited || job->cancelled)
         return;
     job->cancelled = TRUE;
-    job->cancelled_at = g_get_monotonic_time();
-    if (!job->destroyed) {
-        gtk_widget_set_sensitive(job->cancel, FALSE);
-        gtk_label_set_text(GTK_LABEL(job->status), "Cancelling; waiting for the process to stop…");
-    }
+    job->force_timeout = g_timeout_add_seconds_full(G_PRIORITY_DEFAULT, 30, force_if_running,
+                                                    job_ref(job), (GDestroyNotify)gui_job_unref);
     /* The helper's handler lets downloads commit their cancelled/failed state
      * and lets process() terminate yt-dlp's separate process group. */
     g_subprocess_send_signal(job->process, SIGTERM);
-}
-
-static void cancel_clicked(GtkButton *button, gpointer data)
-{
-    (void)button;
-    gui_job_cancel(data);
 }
 
 static void finish_job(GuiJob *job)
@@ -353,24 +275,13 @@ static void finish_job(GuiJob *job)
     job->finished = TRUE;
     if (!job->exit_status)
         job->cancelled = FALSE; /* A committed operation won the cancellation race. */
-    if (job->tick) {
-        g_source_remove(job->tick);
-        job->tick = 0;
+    if (job->force_timeout) {
+        g_source_remove(job->force_timeout);
+        job->force_timeout = 0;
     }
     if (job->drain_timeout) {
         g_source_remove(job->drain_timeout);
         job->drain_timeout = 0;
-    }
-    if (!job->destroyed) {
-        gtk_widget_set_sensitive(job->cancel, FALSE);
-        gtk_label_set_text(GTK_LABEL(job->status), job->cancelled     ? "Cancelled"
-                                                   : job->exit_status ? "Failed"
-                                                                      : "Complete");
-        gtk_progress_bar_set_text(GTK_PROGRESS_BAR(job->progress), NULL);
-        if (!job->exit_status && !job->cancelled)
-            gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(job->progress), 1.0);
-        g_signal_handlers_disconnect_by_data(job->cancel, job);
-        g_signal_handlers_disconnect_by_data(job->panel, job);
     }
     GuiJobs *owner = job->owner;
     owner->active = g_slist_remove(owner->active, job);
@@ -378,7 +289,7 @@ static void finish_job(GuiJob *job)
     /* The callback may release its reference and may start the next queued job.
      * The manager's reference remains alive until after that callback returns. */
     if (job->callback)
-        job->callback(job, job->exit_status, job->cancelled, job->log->str, job->callback_data);
+        job->callback(job, job->exit_status, job->cancelled, job->diagnostic, job->callback_data);
     void (*stopped)(gpointer) = NULL;
     gpointer stopped_data = NULL;
     if (owner->closing && !owner->active) {
@@ -430,10 +341,9 @@ static void set_profile(GSubprocessLauncher *launcher, GuiJobs *jobs)
     }
 }
 
-GuiJob *gui_jobs_start(GuiJobs *jobs, GtkWindow *parent, const char *const argv[],
-                       const char *label, GuiJobDone callback, gpointer user_data, GError **error)
+GuiJob *gui_jobs_start(GuiJobs *jobs, const char *const argv[], GuiDownloadProgress progress,
+                       GuiJobDone callback, gpointer user_data, GError **error)
 {
-    (void)parent;
     if (!jobs || jobs->closing || !argv || !argv[0]) {
         g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CLOSED, "No operation can be started");
         return NULL;
@@ -460,8 +370,9 @@ GuiJob *gui_jobs_start(GuiJobs *jobs, GtkWindow *parent, const char *const argv[
                     "Cannot inherit interface lock: %s", g_strerror(errno));
         return NULL;
     }
-    GSubprocessLauncher *launcher =
-        g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE);
+    GSubprocessLauncher *launcher = g_subprocess_launcher_new(
+        G_SUBPROCESS_FLAGS_STDERR_PIPE |
+        (progress ? G_SUBPROCESS_FLAGS_STDOUT_PIPE : G_SUBPROCESS_FLAGS_STDOUT_SILENCE));
     g_subprocess_launcher_take_fd(launcher, lock, WORKER_LOCK);
     g_subprocess_launcher_take_fd(launcher, control[0], WORKER_CONTROL);
     set_profile(launcher, jobs);
@@ -487,62 +398,24 @@ GuiJob *gui_jobs_start(GuiJobs *jobs, GtkWindow *parent, const char *const argv[
     job->process = process;
     job->reads = g_cancellable_new();
     job->control = control[1];
-    job->pid = (pid_t)strtol(g_subprocess_get_identifier(process), NULL, 10);
+    job->progress = progress;
     job->callback = callback;
     job->callback_data = user_data;
-    job->log = g_string_new(NULL);
-    job->panel = g_object_ref_sink(gtk_box_new(GTK_ORIENTATION_VERTICAL, 5));
-    GtkWidget *header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    GtkWidget *title = gtk_label_new(label ? label : argv[0]);
-    gtk_label_set_xalign(GTK_LABEL(title), 0);
-    gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_END);
-    gtk_box_pack_start(GTK_BOX(header), title, TRUE, TRUE, 0);
-    job->cancel = gtk_button_new_with_label("Cancel");
-    gtk_box_pack_end(GTK_BOX(header), job->cancel, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(job->panel), header, FALSE, FALSE, 0);
-    job->status = gtk_label_new("Running…");
-    gtk_label_set_xalign(GTK_LABEL(job->status), 0);
-    gtk_box_pack_start(GTK_BOX(job->panel), job->status, FALSE, FALSE, 0);
-    job->progress = gtk_progress_bar_new();
-    gtk_progress_bar_set_show_text(GTK_PROGRESS_BAR(job->progress), TRUE);
-    gtk_box_pack_start(GTK_BOX(job->panel), job->progress, FALSE, FALSE, 0);
-    GtkWidget *details = gtk_expander_new("Process output");
-    GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_AUTOMATIC,
-                                   GTK_POLICY_AUTOMATIC);
-    gtk_widget_set_size_request(scroll, -1, 140);
-    job->text = gtk_text_view_new();
-    gtk_text_view_set_editable(GTK_TEXT_VIEW(job->text), FALSE);
-    gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(job->text), FALSE);
-    gtk_text_view_set_monospace(GTK_TEXT_VIEW(job->text), TRUE);
-    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(job->text), GTK_WRAP_WORD_CHAR);
-    gtk_container_add(GTK_CONTAINER(scroll), job->text);
-    gtk_container_add(GTK_CONTAINER(details), scroll);
-    gtk_box_pack_start(GTK_BOX(job->panel), details, FALSE, FALSE, 0);
-    g_signal_connect(job->cancel, "clicked", G_CALLBACK(cancel_clicked), job);
-    g_signal_connect(job->panel, "destroy", G_CALLBACK(panel_destroyed), job);
-    gtk_widget_show_all(job->panel);
     jobs->active = g_slist_prepend(jobs->active, job);
-    GInputStream *streams[] = {g_subprocess_get_stdout_pipe(process),
-                               g_subprocess_get_stderr_pipe(process)};
-    for (int i = 0; i < 2; i++) {
+    GInputStream *streams[] = {g_subprocess_get_stderr_pipe(process),
+                               progress ? g_subprocess_get_stdout_pipe(process) : NULL};
+    for (int i = 0; i < 2 && streams[i]; i++) {
         JobRead *read = g_new0(JobRead, 1);
         read->job = job_ref(job);
         read->stream = streams[i];
+        read->stderr_stream = i == 0;
         read->line = g_string_new(NULL);
         job->streams++;
         g_input_stream_read_bytes_async(read->stream, 4096, G_PRIORITY_DEFAULT, job->reads,
                                         read_job_output, read);
     }
-    job->tick = g_timeout_add_full(G_PRIORITY_DEFAULT, 250, job_tick, job_ref(job),
-                                   (GDestroyNotify)gui_job_unref);
     g_subprocess_wait_async(process, NULL, child_reaped, job_ref(job));
     return job;
-}
-
-GtkWidget *gui_job_widget(GuiJob *job)
-{
-    return job ? job->panel : NULL;
 }
 
 gboolean gui_jobs_running(GuiJobs *jobs)

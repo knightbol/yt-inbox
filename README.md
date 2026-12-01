@@ -5,7 +5,7 @@ The first complete check adds its latest eligible upload; subsequent checks add
 new videos. Only **Mark watched** or **Skip** removes a video from the inbox.
 Playing a video, closing mpv and downloading it never mark it watched.
 
-**1.7.0-c.1:** the GTK desktop app, ncurses terminal UI, command line, feed and
+**1.7.0-c.2:** the GTK desktop app, ncurses terminal UI, command line, feed and
 sync logic, installer, mpv extension and tests are written in C. The source ZIP
 contains no project Python or Lua scripts. yt-dlp, mpv and ffmpeg remain external
 programs; the distribution's yt-dlp still uses Python. This project was written
@@ -54,7 +54,8 @@ remains available for comparison or rollback.
 1. Open **Edit channels**, paste a channel URL or `@handle` per line, save, then
    **Check now**. In the TUI, `e` edits the same file and `r` checks it.
 2. Play the selected video or download it for later. Offline copies take
-   priority. When finished, mark it watched or skip it. Use **Undo** to reverse
+   priority. In the GUI, the **Offline** column shows the percentage; **Cancel downloads**
+   stops the queue. When finished, mark the video watched or skip it. Use **Undo** to reverse
    the last change; **Restore to inbox** makes an old video pending again.
 3. For older videos, open the channel archive in the GUI and select **Load older
    videos**. In the TUI press `5`, choose a channel, press Enter, then `n` for

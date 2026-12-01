@@ -2,10 +2,12 @@
 #define YT_INBOX_GUI_JOBS_H
 
 #include "inbox.h"
-#include <gtk/gtk.h>
+#include <gio/gio.h>
 
 typedef struct GuiJobs GuiJobs;
 typedef struct GuiJob GuiJob;
+
+typedef void (*GuiDownloadProgress)(double percent, gpointer user_data);
 
 /* Called on the GTK main context after the helper is reaped and its output is
  * drained. diagnostic is borrowed for the callback; exit_status follows shell
@@ -17,13 +19,11 @@ typedef void (*GuiJobDone)(GuiJob *job, int exit_status, gboolean cancelled, con
  * duplicate of interface_fd; it does not share the parent's SQLite connection.
  * All functions except the worker dispatcher run on the GTK main thread. */
 GuiJobs *gui_jobs_new(App *app, int interface_fd);
-GuiJob *gui_jobs_start(GuiJobs *jobs, GtkWindow *parent, const char *const argv[],
-                       const char *label, GuiJobDone callback, gpointer user_data, GError **error);
+/* A successful start returns one caller-owned reference. Pass progress only
+ * for downloads; other operations discard stdout. Diagnostics are from stderr. */
+GuiJob *gui_jobs_start(GuiJobs *jobs, const char *const argv[], GuiDownloadProgress progress,
+                       GuiJobDone callback, gpointer user_data, GError **error);
 
-/* A successful start returns one caller-owned reference. The widget is a
- * borrowed, nonmodal progress/log panel. Once added to a container it survives
- * gui_job_unref(), including after failure, until that container destroys it. */
-GtkWidget *gui_job_widget(GuiJob *job);
 void gui_job_cancel(GuiJob *job);
 void gui_job_unref(GuiJob *job);
 gboolean gui_jobs_running(GuiJobs *jobs);

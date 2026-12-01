@@ -63,6 +63,35 @@ static void select_first(Gui *g)
     gtk_tree_path_free(path);
     pump();
 }
+/* Exercise the real yt-dlp -> worker -> GTK pipe, including cancellation,
+ * without touching the network or depending on media tools. */
+static gboolean install_fake_media(const char *root)
+{
+    g_autofree char *self = g_file_read_link("/proc/self/exe", NULL);
+    g_autofree char *downloader = g_build_filename(root, "yt-dlp", NULL);
+    g_autofree char *ffmpeg = g_build_filename(root, "ffmpeg", NULL);
+    g_autofree char *path = g_strconcat(root, ":", g_getenv("PATH"), NULL);
+    return self && symlink(self, downloader) == 0 && symlink(self, ffmpeg) == 0 &&
+           setenv("PATH", path, 1) == 0;
+}
+
+static gboolean download_cell_reaches(Gui *g, const char *wanted)
+{
+    gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    do {
+        pump();
+        GtkTreeIter iter;
+        if (!gtk_tree_model_get_iter_first(GTK_TREE_MODEL(g->model), &iter))
+            return FALSE;
+        g_autofree char *value = NULL;
+        gtk_tree_model_get(GTK_TREE_MODEL(g->model), &iter, COL_DOWNLOAD, &value, -1);
+        if (!g_strcmp0(value, wanted))
+            return TRUE;
+        g_usleep(10000);
+    } while (g->transfer_job && g_get_monotonic_time() < deadline);
+    return FALSE;
+}
+
 static int exercise(Gui *g)
 {
 #define EXPECT(condition)                                                                          \
@@ -123,6 +152,24 @@ static int exercise(Gui *g)
     gtk_combo_box_set_active(GTK_COMBO_BOX(g->view_selector), VIEW_INBOX);
     EXPECT(visible_rows(g) == 1);
 
+    /* Progress belongs to the selected video even after a refresh. The same
+     * Cancel downloads button must still stop the real worker and its child. */
+    select_first(g);
+    gtk_button_clicked(GTK_BUTTON(g->download));
+    EXPECT(g->transfer_job && download_cell_reaches(g, "Downloading 42.5%"));
+    reload_rows(g);
+    EXPECT(download_cell_reaches(g, "Downloading 42.5%") &&
+           gtk_widget_get_sensitive(g->cancel_download));
+    gtk_button_clicked(GTK_BUTTON(g->cancel_download));
+    EXPECT(settle(g) && download_cell_reaches(g, "Cancelled — retry available"));
+    EXPECT(saved_status(g, "pending"));
+
+    /* A failed worker explains the error without opening a second panel. */
+    const char *invalid_link[] = {"_open-url", "invalid", NULL};
+    EXPECT(start_job(g, JOB_OTHER, invalid_link, "Opening browser", FALSE));
+    EXPECT(settle(g) &&
+           strstr(gtk_label_get_text(GTK_LABEL(g->status)), "Only HTTPS YouTube links"));
+
     /* Browse a channel and page/search only the loaded archive; no fetch. */
     gtk_combo_box_set_active(GTK_COMBO_BOX(g->view_selector), VIEW_CHANNELS);
     EXPECT(visible_rows(g) == 1);
@@ -155,6 +202,17 @@ static int exercise(Gui *g)
 
 int main(int argc, char **argv)
 {
+    const char *name = strrchr(argv[0], '/');
+    name = name ? name + 1 : argv[0];
+    if (!strcmp(name, "yt-dlp")) {
+        puts("YT_INBOX_PROGRESS: 42.5%");
+        fflush(stdout);
+        alarm(10);
+        for (;;)
+            pause();
+    }
+    if (!strcmp(name, "ffmpeg"))
+        return 2; /* a cancelled transfer must not start a merge */
     int worker_status = 0;
     if (gui_jobs_dispatch_worker(argc, argv, &worker_status))
         return worker_status;
@@ -166,7 +224,7 @@ int main(int argc, char **argv)
     }
     alarm(35);
     char root[] = "/tmp/yt-inbox-gtk-test-XXXXXX";
-    if (!mkdtemp(root) || setenv("YT_INBOX_HOME", root, 1))
+    if (!mkdtemp(root) || setenv("YT_INBOX_HOME", root, 1) || !install_fake_media(root))
         return 2;
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
         return 2;
@@ -193,7 +251,6 @@ int main(int argc, char **argv)
     if (g.search_source)
         g_source_remove(g.search_source);
     g_queue_clear_full(&g.download_queue, g_free);
-    g_queue_clear(&g.completed_panels);
     json_object_put(g.rows);
     g_free(g.channel_id);
     g_free(g.transfer_id);
@@ -216,6 +273,7 @@ int main(int argc, char **argv)
     curl_global_cleanup();
     nftw(root, remove_fixture, 32, FTW_DEPTH | FTW_PHYS);
     puts(rc ? "GTK behaviour test FAILED."
-            : "GTK behaviour test passed: filter, watched, undo, archive, close and persistence.");
+            : "GTK behaviour test passed: filter, watched, undo, download progress, cancellation, "
+              "errors, archive and persistence.");
     return rc ? 1 : 0;
 }

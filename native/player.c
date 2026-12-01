@@ -292,8 +292,7 @@ static int play(App *a, const char *id, const char *output, bool desktop, int he
     args[n++] = strf("--script-opts-append=yt_inbox-mode=%s", mode);
     args[n++] = strf("--script-opts-append=yt_inbox-online=%s", file ? "no" : "yes");
     ARG("--script-opts-append=yt_inbox-stage=0");
-    ARG(desktop ? "--script-opts-append=yt_inbox-telemetry=yes"
-                : "--script-opts-append=yt_inbox-telemetry=no");
+    ARG("--script-opts-append=yt_inbox-telemetry=no");
     int limit = desktop ? adaptive_screen_limit(height) : 720;
     int fps = desktop ? adaptive_screen_fps(refresh_mhz) : 60;
     char *formats[4] = {format_selector(limit, fps, true, false),

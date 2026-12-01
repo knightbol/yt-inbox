@@ -12,7 +12,7 @@
 #include <limits.h>
 #include <stdint.h>
 
-#define VERSION "1.7.0-c.1"
+#define VERSION "1.7.0-c.2"
 #define MAX_DATA (16U * 1000U * 1000U)
 typedef struct json_object Json;
 typedef struct {

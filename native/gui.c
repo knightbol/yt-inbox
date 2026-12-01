@@ -21,10 +21,8 @@ typedef enum { JOB_NETWORK, JOB_MUTATION, JOB_TRANSFER, JOB_PLAYER, JOB_OTHER } 
 typedef struct Gui Gui;
 typedef struct {
     Gui *gui;
-    GuiJob *job;
     JobKind kind;
     char *label;
-    char *id;
     gboolean automatic;
 } JobContext;
 
@@ -39,7 +37,6 @@ struct Gui {
     GtkWidget *play, *browser, *watched, *skipped, *restore, *undo;
     GtkWidget *download, *cancel_download, *remove_download, *selected_link, *copy_link;
     GtkWidget *check, *sync, *classify, *older, *refresh_archive, *hide_shorts;
-    GtkWidget *activity, *activity_box;
     GtkListStore *model;
     Json *rows;
     char *channel_id;
@@ -51,7 +48,7 @@ struct Gui {
     GuiJob *network_job, *mutation_job, *transfer_job;
     char *transfer_id;
     GQueue download_queue;
-    GQueue completed_panels;
+    char transfer_label[48];
     GStatBuf settings_stat;
 };
 
@@ -301,10 +298,9 @@ static void render_page(Gui *g, GPtrArray *selection)
         char *name = clean_text(jstr(r, channel ? "name" : "channel"));
         char *title = clean_text(jstr(r, channel ? "error" : "title"));
         const char *id = jstr(r, "id");
-        const char *download =
-            queued_download(g, id)
-                ? (g->transfer_id && !strcmp(g->transfer_id, id) ? "Downloading" : "Queued")
-                : state_label(jstr(r, "download_state"));
+        const char *download = g_strcmp0(g->transfer_id, id) == 0 ? g->transfer_label
+                               : queued_download(g, id)           ? "Queued"
+                                                        : state_label(jstr(r, "download_state"));
         GtkTreeIter iter;
         gtk_list_store_append(g->model, &iter);
         gtk_list_store_set(g->model, &iter, COL_DATE, date, COL_CHANNEL, name, COL_TITLE, title,
@@ -433,12 +429,34 @@ static void update_actions(Gui *g)
     g_ptr_array_unref(ids);
 }
 
+/* Update only the download cell, without rebuilding the list or moving the selection. */
+static void download_progress(double percent, gpointer data)
+{
+    JobContext *context = data;
+    Gui *g = context->gui;
+    if (g->closing || !g->transfer_id)
+        return;
+    g_snprintf(g->transfer_label, sizeof g->transfer_label, "Downloading %.1f%%", percent);
+    GtkTreeIter iter;
+    GtkTreeModel *model = GTK_TREE_MODEL(g->model);
+    for (gboolean row = gtk_tree_model_get_iter_first(model, &iter); row;
+         row = gtk_tree_model_iter_next(model, &iter)) {
+        char *id;
+        gtk_tree_model_get(model, &iter, COL_ID, &id, -1);
+        gboolean matches = g_strcmp0(id, g->transfer_id) == 0;
+        g_free(id);
+        if (matches) {
+            gtk_list_store_set(g->model, &iter, COL_DOWNLOAD, g->transfer_label, -1);
+            break;
+        }
+    }
+}
+
 static void finished_job(GuiJob *job, int exit_status, gboolean cancelled, const char *diagnostic,
                          gpointer data)
 {
     JobContext *context = data;
     Gui *g = context->gui;
-    GtkWidget *panel = gui_job_widget(job);
     if (context->kind == JOB_NETWORK) {
         g->network_job = NULL;
         g->network_is_types = FALSE;
@@ -453,29 +471,20 @@ static void finished_job(GuiJob *job, int exit_status, gboolean cancelled, const
     if (!g->closing) {
         char *text =
             cancelled ? g_strdup_printf("%s cancelled. Completed work is retained.", context->label)
+            : exit_status && diagnostic && *diagnostic
+                ? g_strdup_printf("%s failed: %s", context->label, diagnostic)
             : exit_status
-                ? g_strdup_printf("%s failed. %s", context->label,
-                                  diagnostic && *diagnostic ? diagnostic
-                                                            : "Open Activity for details.")
+                ? g_strdup_printf("%s failed (exit code %d).", context->label, exit_status)
             : context->kind == JOB_PLAYER
                 ? g_strdup("Playback closed. Watched status is unchanged.")
                 : g_strdup_printf("%s completed.", context->label);
         if (!context->automatic || exit_status == 0)
             set_status_text(g, text);
         g_free(text);
-        if (exit_status && !cancelled && !context->automatic)
-            gtk_expander_set_expanded(GTK_EXPANDER(g->activity), TRUE);
         reload_rows(g);
-    }
-    /* Keep a short, inspectable history without retaining unbounded GTK logs. */
-    if (panel) {
-        g_queue_push_tail(&g->completed_panels, panel);
-        while (g_queue_get_length(&g->completed_panels) > 5)
-            gtk_widget_destroy(g_queue_pop_head(&g->completed_panels));
     }
     gui_job_unref(job);
     g_free(context->label);
-    g_free(context->id);
     g_free(context);
     if (!g->closing) {
         if (g->check_after_types && !g->network_job) {
@@ -499,8 +508,8 @@ static GuiJob *start_job(Gui *g, JobKind kind, const char *const argv[], const c
     context->label = g_strdup(label);
     context->automatic = automatic;
     GError *error = NULL;
-    GuiJob *job =
-        gui_jobs_start(g->jobs, GTK_WINDOW(g->window), argv, label, finished_job, context, &error);
+    GuiJob *job = gui_jobs_start(g->jobs, argv, kind == JOB_TRANSFER ? download_progress : NULL,
+                                 finished_job, context, &error);
     if (!job) {
         set_status_text(g, error ? error->message : "Could not start operation.");
         g_clear_error(&error);
@@ -508,11 +517,6 @@ static GuiJob *start_job(Gui *g, JobKind kind, const char *const argv[], const c
         g_free(context);
         return NULL;
     }
-    context->job = job;
-    gtk_box_pack_start(GTK_BOX(g->activity_box), gui_job_widget(job), FALSE, FALSE, 0);
-    gtk_widget_show_all(gui_job_widget(job));
-    if (!automatic)
-        gtk_expander_set_expanded(GTK_EXPANDER(g->activity), TRUE);
     if (kind == JOB_NETWORK) {
         g->network_job = job;
         g->network_is_types = !strcmp(argv[0], "types");
@@ -523,7 +527,7 @@ static GuiJob *start_job(Gui *g, JobKind kind, const char *const argv[], const c
     else if (kind == JOB_PLAYER)
         g->player_count++;
     if (!automatic) {
-        char *text = g_strdup_printf("%s…", label);
+        char *text = g_strdup_printf(kind == JOB_NETWORK ? "%s… (Esc to cancel)" : "%s…", label);
         set_status_text(g, text);
         g_free(text);
     }
@@ -664,6 +668,7 @@ static void start_next_download(Gui *g)
     if (g->closing || g->transfer_job || g_queue_is_empty(&g->download_queue))
         return;
     g->transfer_id = g_queue_pop_head(&g->download_queue);
+    g_strlcpy(g->transfer_label, "Downloading", sizeof g->transfer_label);
     const char *argv[] = {"download", g->transfer_id, NULL};
     if (!start_job(g, JOB_TRANSFER, argv, "Downloading video", FALSE)) {
         g_clear_pointer(&g->transfer_id, g_free);
@@ -1084,6 +1089,12 @@ static gboolean key_pressed(GtkWidget *window, GdkEventKey *event, gpointer data
     GtkWidget *focus = gtk_window_get_focus(GTK_WINDOW(g->window));
     if (GTK_IS_ENTRY(focus) || GTK_IS_TEXT_VIEW(focus))
         return FALSE;
+    if (event->keyval == GDK_KEY_Escape && g->network_job) {
+        g->check_after_types = FALSE;
+        gui_job_cancel(g->network_job);
+        set_status_text(g, "Cancelling network operation…");
+        return TRUE;
+    }
     if ((event->state & GDK_CONTROL_MASK) && event->keyval == GDK_KEY_r) {
         start_check(g);
         return TRUE;
@@ -1352,15 +1363,6 @@ static void build_window(Gui *g)
     for (size_t i = 0; i < sizeof buttons / sizeof *buttons; i++)
         flow_add(actions, buttons[i]);
     gtk_box_pack_start(GTK_BOX(box), actions, FALSE, FALSE, 0);
-    g->activity = gtk_expander_new("Activity");
-    GtkWidget *activity_scroll = gtk_scrolled_window_new(NULL, NULL);
-    gtk_widget_set_size_request(activity_scroll, -1, 150);
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(activity_scroll), GTK_POLICY_NEVER,
-                                   GTK_POLICY_AUTOMATIC);
-    g->activity_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
-    gtk_container_add(GTK_CONTAINER(activity_scroll), g->activity_box);
-    gtk_container_add(GTK_CONTAINER(g->activity), activity_scroll);
-    gtk_box_pack_start(GTK_BOX(box), g->activity, FALSE, FALSE, 0);
     g->status = text_label("Select a video to play or change its status. Ctrl+F searches; Ctrl+R "
                            "checks uploads; Ctrl+Z undoes.");
     gtk_label_set_lines(GTK_LABEL(g->status), 2);
@@ -1478,7 +1480,6 @@ int main(int argc, char **argv)
     if (g.jobs)
         gui_jobs_free(g.jobs);
     g_queue_clear_full(&g.download_queue, g_free);
-    g_queue_clear(&g.completed_panels);
     json_object_put(g.rows);
     g_clear_pointer(&g.channel_id, g_free);
     g_clear_pointer(&g.transfer_id, g_free);
