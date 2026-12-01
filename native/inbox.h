@@ -12,7 +12,7 @@
 #include <limits.h>
 #include <stdint.h>
 
-#define VERSION "1.6.0-c.1"
+#define VERSION "1.7.0-c.1"
 #define MAX_DATA (16U * 1000U * 1000U)
 typedef struct json_object Json;
 typedef struct {
@@ -42,6 +42,7 @@ int app_open(App *a);
 void app_close(App *a);
 int settings_load(App *a);
 int settings_save(App *a);
+bool valid_daily_time(const char *value);
 bool hide_shorts(App *a);
 const char *playback_mode(App *a); /* Borrowed. */
 
@@ -90,8 +91,7 @@ Json *parse_feed(App *a, const char *xml, const char *cid);
 int ingest(App *a, const char *cid, const char *name, Json *entries, const char *cycle,
            bool complete);
 
-/* Sync data format is shared with syncing.py. Both implementations use the
- * same locks, revision ordering and atomic database/file projection. */
+/* Version-1 sync documents also work with the earlier Python release. */
 bool sync_configured(App *a);
 int sync_record_status(App *a, const char *id);
 int sync_validate(App *a, Json *doc);
@@ -108,10 +108,14 @@ char *local_video(App *a, const char *id);
 int download_video(App *a, const char *id);
 int remove_download(App *a, const char *id);
 int play_video(App *a, const char *id, const char *output);
+int play_desktop(App *a, const char *id, int height, int refresh_mhz);
 int tmux_play(App *a, char **argv); /* 1 = not a local VT tmux client. */
 int tmux_job(App *a, const char *path);
 int tui(App *a, const char *output);
-int install_native(App *a, bool enable, bool primary);
+int install_native(App *a, bool enable, bool primary, const char *profile);
+int update_schedule(App *a);
+int uninstall_native(App *a, bool use_systemd);
 int notify_digest(App *a, bool test);
+int launch_notification(App *a);
 int run_command(App *a, int argc, char **argv);
 #endif

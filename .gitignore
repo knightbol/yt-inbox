@@ -1,4 +1,4 @@
-# Python build and test files
+# Compiled output, and caches left by older source releases
 __pycache__/
 *.py[cod]
 .pytest_cache/

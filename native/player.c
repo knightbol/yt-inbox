@@ -1,6 +1,7 @@
 /* Delegate extraction/decoding to their maintained tools. The inbox owns
  * selection, bounded formats, download state and explicit user actions. */
 #include "inbox.h"
+#include "adaptive.h"
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -249,7 +250,8 @@ static bool local_vt(void)
     return true;
 }
 
-int play_video(App *a, const char *id, const char *output)
+static int play(App *a, const char *id, const char *output, bool desktop, int height,
+                int refresh_mhz)
 {
     if (!valid_video(id))
         return fail(a, "Invalid video ID");
@@ -274,24 +276,28 @@ int play_video(App *a, const char *id, const char *output)
 #define ARG(value) args[n++] = strdup(value)
     ARG("mpv");
     ARG("--terminal=yes");
-    ARG("--input-terminal=yes");
+    ARG(desktop ? "--input-terminal=no" : "--input-terminal=yes");
     ARG("--term-status-msg=");
     ARG("--msg-level=all=warn");
-    char *script = strf("%s/playback.lua", a->assets);
+    char *script = strf("%s/playback.so", a->assets);
     if (access(script, R_OK)) {
         for (size_t i = 0; i < n; i++)
             free(args[i]);
         free(script);
         free(file);
-        return fail(a, "playback.lua is missing beside the executable; rebuild or reinstall");
+        return fail(a, "playback.so is missing beside the executable; rebuild or reinstall");
     }
     args[n++] = strf("--script=%s", script);
     free(script);
     args[n++] = strf("--script-opts-append=yt_inbox-mode=%s", mode);
     args[n++] = strf("--script-opts-append=yt_inbox-online=%s", file ? "no" : "yes");
     ARG("--script-opts-append=yt_inbox-stage=0");
-    ARG("--script-opts-append=yt_inbox-telemetry=no");
-    char *formats[4] = {format_selector(720, 60, true, false), format_selector(720, 30, true, true),
+    ARG(desktop ? "--script-opts-append=yt_inbox-telemetry=yes"
+                : "--script-opts-append=yt_inbox-telemetry=no");
+    int limit = desktop ? adaptive_screen_limit(height) : 720;
+    int fps = desktop ? adaptive_screen_fps(refresh_mhz) : 60;
+    char *formats[4] = {format_selector(limit, fps, true, false),
+                        format_selector(limit < 1080 ? limit : 1080, 30, true, true),
                         format_selector(720, 30, true, true), format_selector(480, 30, true, true)};
     for (int i = 0; i < 4; i++)
         args[n++] = strf("--script-opts-append=yt_inbox-format%d=%s", i, formats[i]);
@@ -337,4 +343,14 @@ int play_video(App *a, const char *id, const char *output)
     free(file);
     return rc;
 #undef ARG
+}
+
+int play_video(App *a, const char *id, const char *output)
+{
+    return play(a, id, output, false, 720, 60000);
+}
+
+int play_desktop(App *a, const char *id, int height, int refresh_mhz)
+{
+    return play(a, id, "window", true, height, refresh_mhz);
 }

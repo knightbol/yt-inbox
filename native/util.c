@@ -482,6 +482,13 @@ void app_close(App *a)
         sqlite3_close(a->db);
 }
 
+bool valid_daily_time(const char *value)
+{
+    return value && strlen(value) == 5 && value[2] == ':' && value[0] >= '0' && value[0] <= '2' &&
+           value[1] >= '0' && value[1] <= '9' && (value[0] != '2' || value[1] <= '3') &&
+           value[3] >= '0' && value[3] <= '5' && value[4] >= '0' && value[4] <= '9';
+}
+
 int settings_load(App *a)
 {
     char *path = strf("%s/settings.json", a->config);
@@ -489,11 +496,8 @@ int settings_load(App *a)
     free(path);
     if (!j)
         return -1;
-    int hour = -1, minute = -1;
-    char tail;
     const char *clock = jstr(j, "daily_time"), *player = jstr(j, "player");
-    bool valid = strlen(clock) == 5 && sscanf(clock, "%2d:%2d%c", &hour, &minute, &tail) == 2 &&
-                 hour >= 0 && hour < 24 && minute >= 0 && minute < 60;
+    bool valid = valid_daily_time(clock);
     valid = valid && (!strcmp(player, "mpv") || !strcmp(player, "browser"));
     const char *keys[] = {"hide_shorts", "terminal_only"};
     for (int i = 0; i < 2; i++)

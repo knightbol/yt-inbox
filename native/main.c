@@ -1,5 +1,6 @@
 #include "inbox.h"
 #include <curl/curl.h>
+#include <errno.h>
 #include <locale.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,8 +22,9 @@ static bool option(int argc, char **argv, const char *name)
 }
 static void help(void)
 {
-    puts("YouTube Inbox " VERSION " — native C CLI/TUI\n"
-         "  tui [--video-output auto|drm|window]     terminal interface (default)\n"
+    puts("YouTube Inbox " VERSION " — C desktop, terminal and command-line interfaces\n"
+         "  gui                                    graphical inbox (GTK)\n"
+         "  tui [--video-output auto|drm|window]    terminal inbox\n"
          "  check [--scheduled] [--no-notify]       fetch new uploads\n"
          "  list [--json]                          pending videos\n"
          "  channels [--json]                      followed channels\n"
@@ -33,11 +35,11 @@ static void help(void)
          "  remove-download VIDEO_ID --yes         remove offline files only\n"
          "  types                                 classify a bounded batch\n"
          "  edit                                  edit channels.txt\n"
-         "  config [hide_shorts|playback_mode|download_height VALUE]\n"
+         "  config [hide_shorts|playback_mode|download_height|player|daily_time VALUE]\n"
          "  sync [setup OWNER/REPO|status|disable] [--quiet]\n"
          "  status | notify | test-notification\n"
-         "  install [--primary] [--no-enable]       install for this user\n"
-         "  gui                                   launch the optional existing Python GUI\n"
+         "  install [--primary [--desktop|--terminal]] [--no-enable]\n"
+         "  uninstall [--no-systemd]               remove the native app, keep your data\n"
          "No API key needed. Watched state is always manual.");
 }
 static int print_rows(App *a, Json *rows, bool as_json, bool channels)
@@ -69,7 +71,16 @@ static int print_rows(App *a, Json *rows, bool as_json, bool channels)
 
 int run_command(App *a, int argc, char **argv)
 {
-    const char *cmd = argc ? argv[0] : "tui", *output = "auto";
+    const char *cmd = argc ? argv[0] : NULL, *output = "auto";
+    if (!cmd) {
+        const char *wayland = getenv("WAYLAND_DISPLAY"), *x11 = getenv("DISPLAY");
+        char *gui = strf("%s/yt-inbox-gui", a->assets);
+        bool desktop = ((wayland && *wayland) || (x11 && *x11)) &&
+                       !json_object_get_boolean(jget(a->settings, "terminal_only")) &&
+                       access(gui, X_OK) == 0;
+        cmd = desktop ? "gui" : "tui";
+        free(gui);
+    }
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "--video-output")) {
             if (i + 1 >= argc)
@@ -173,8 +184,14 @@ int run_command(App *a, int argc, char **argv)
         }
         if (argc != 3)
             return fail(a, "Use config KEY VALUE");
-        if (!strcmp(argv[1], "hide_shorts") &&
-            (!strcmp(argv[2], "true") || !strcmp(argv[2], "false")))
+        bool schedule = !strcmp(argv[1], "daily_time");
+        if (schedule && valid_daily_time(argv[2]))
+            jsetstr(a->settings, "daily_time", argv[2]);
+        else if (!strcmp(argv[1], "player") &&
+                 (!strcmp(argv[2], "mpv") || !strcmp(argv[2], "browser")))
+            jsetstr(a->settings, "player", argv[2]);
+        else if (!strcmp(argv[1], "hide_shorts") &&
+                 (!strcmp(argv[2], "true") || !strcmp(argv[2], "false")))
             json_object_object_add(a->settings, "hide_shorts",
                                    json_object_new_boolean(!strcmp(argv[2], "true")));
         else if (!strcmp(argv[1], "download_height") &&
@@ -188,21 +205,49 @@ int run_command(App *a, int argc, char **argv)
             jsetstr(a->settings, "playback_mode", argv[2]);
         else
             return fail(
-                a, "Invalid config key/value; use hide_shorts, playback_mode or download_height");
-        return settings_save(a);
+                a, "Invalid setting. See --help; the daily time must be HH:MM (24-hour clock).");
+        if (settings_save(a))
+            return -1;
+        return schedule ? update_schedule(a) : 0;
     }
-    if (!strcmp(cmd, "install"))
-        return install_native(a, !option(argc, argv, "--no-enable"),
-                              option(argc, argv, "--primary"));
-    if (!strcmp(cmd, "gui")) {
-        char *path = strf("%s/app/cli.py", a->data);
-        if (access(path, R_OK)) {
-            free(path);
-            return fail(a, "The optional Python GUI is not installed; run install.sh --desktop "
-                           "from the repository");
+    if (!strcmp(cmd, "install")) {
+        bool primary = false, enable = true;
+        const char *profile = NULL;
+        for (int i = 1; i < argc; i++) {
+            if (!strcmp(argv[i], "--primary"))
+                primary = true;
+            else if (!strcmp(argv[i], "--no-enable"))
+                enable = false;
+            else if (!strcmp(argv[i], "--desktop") || !strcmp(argv[i], "--terminal")) {
+                if (profile && strcmp(profile, argv[i] + 2))
+                    return fail(a, "Choose either --desktop or --terminal");
+                profile = argv[i] + 2;
+            } else
+                return fail(a, "Unknown install option: %s", argv[i]);
         }
-        char *args[] = {"python3", path, "gui", NULL};
-        int rc = foreground(a, args);
+        if (profile && !primary)
+            return fail(a, "Use --primary when selecting an installation profile");
+        int lock = lock_file(a, "interface.lock");
+        if (lock < 0)
+            return -1;
+        int rc = install_native(a, enable, primary, profile);
+        close(lock);
+        return rc;
+    }
+    if (!strcmp(cmd, "uninstall")) {
+        if (argc > 2 || (argc == 2 && strcmp(argv[1], "--no-systemd")))
+            return fail(a, "Use uninstall [--no-systemd]");
+        return uninstall_native(a, argc == 1);
+    }
+    if (!strcmp(cmd, "gui")) {
+        if (argc > 1)
+            return fail(a, "Use gui without arguments");
+        char *path = strf("%s/yt-inbox-gui", a->assets);
+        execl(path, path, (char *)NULL);
+        int rc =
+            errno == ENOENT
+                ? fail(a, "Native GUI missing. Run make install-desktop from the source folder.")
+                : fail(a, "Cannot open the native GUI: %s", strerror(errno));
         free(path);
         return rc;
     }

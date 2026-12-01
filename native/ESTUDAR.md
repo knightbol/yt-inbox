@@ -14,18 +14,49 @@ estudar o núcleo sem implementar um leitor multimédia.
 | `schema.sql` | Tabelas, relações e estados permitidos. |
 | `store.c` | Consultas, transações, alterações de estado e undo. |
 | `tui.c` | Ciclo de eventos, teclas, páginas, desenho e suspensão do terminal. |
+| [gui.c](gui.c) | Janela GTK: seleção de vídeos, botões, pesquisa e páginas. |
+| [gui_jobs.c](gui_jobs.c) | Como executar uma descarga ou abrir o leitor sem bloquear a janela. |
 | `feeds.c` | URLs, parsing XML, validação, feeds, arquivo e Shorts. |
 | `util.c` | Ficheiros, JSON, memória, processos, sinais e HTTPS. |
 | `player.c` | Argumentos do mpv, descargas e validação de ficheiros locais. |
+| [adaptive.c](adaptive.c) | Como decidir se o vídeo deve passar para uma qualidade inferior. |
+| [adaptive_mpv.c](adaptive_mpv.c) | Como ler os dados reais do leitor e mudar de formato sem perder a posição. |
 | `sync.c` | Relógios lógicos, conflitos e projeção de estado para channels.txt. |
 | `tmux.c` | Entrega do terminal real ao leitor e regresso à sessão. |
-| `install.c` | Instalação por utilizador e criação dos serviços. |
+| `install.c`, `uninstall.c` | Instalação por utilizador e remoção do programa sem apagar o histórico. |
+| `notifications.c` | Envio do resumo diário e tratamento do botão «Open inbox». |
 | `embed.c` | Pequena ferramenta de compilação que incorpora o SQL no binário. |
 
 Começa por seguir um caminho completo: `watched VIDEO_ID` em `main.c`, depois
 `set_status()` em `store.c`. A função abre uma transação, guarda a ação anterior,
 altera o vídeo e regista uma revisão de sincronização. Só depois confirma a
 transação. Se alguma operação falhar, faz rollback.
+
+## Seguir um clique na janela
+
+1. Em [gui.c](gui.c), procura o texto `"Mark watched"`. O botão está ligado à
+   função `change_status()`: lê os identificadores dos vídeos selecionados e
+   pede a execução do comando `watched`.
+2. Em [gui_jobs.c](gui_jobs.c), `gui_jobs_start()` arranca outra instância do
+   executável gráfico em modo de trabalho. Esta abre a sua própria ligação ao
+   SQLite. A janela continua a receber cliques enquanto o comando corre.
+3. O comando chega a `set_status()` em [store.c](store.c), tal como se o tivesses
+   escrito no terminal. Em `finished_job()`, a janela volta a ler a lista;
+   o estado já ficou guardado mesmo que feches a janela.
+
+O caso está reproduzido em [tests/test_gui.c](tests/test_gui.c): o teste
+seleciona uma linha, prime o botão, verifica a base, desfaz a alteração e volta
+a abrir a base depois de fechar a janela.
+
+## Seguir uma mudança de qualidade
+
+`adaptive_sample()`, em [adaptive.c](adaptive.c), não abre janelas nem usa a
+rede. Recebe uma amostra do leitor, avalia o descodificador e as perdas de
+fotogramas e decide se deve baixar de qualidade. Uma pausa, um salto no vídeo
+ou o carregamento da memória intermédia não contam como prova de lentidão.
+[adaptive_mpv.c](adaptive_mpv.c) faz a ligação ao mpv: recolhe as amostras e
+aplica a decisão. A compilação produz `playback.so`, carregado pelo próprio
+mpv. Esta separação permite testar a decisão sem ter uma placa gráfica concreta.
 
 ## Memória e valores de retorno
 
@@ -85,26 +116,29 @@ os registos guardados. Nenhuma transação SQLite fica aberta durante pedidos HT
 Na raiz do repositório:
 
 ```sh
-make -C native
+make desktop
 ./native/build/yt-inbox-c --help
-YT_INBOX_HOME="$PWD/native-demo" ./native/build/yt-inbox-c tui
+YT_INBOX_HOME="$PWD/native-demo" ./native/build/yt-inbox-c gui
 ```
 
-Esta variável cria um perfil de estudo separado do teu histórico habitual. Usa
-esse perfil também quando executares comandos de teste ou depuração.
+Esta variável cria um perfil de estudo separado do teu histórico habitual. Para
+experimentar só o terminal, usa `make terminal` e, no último comando, troca
+`gui` por `tui`.
 
 Para compilar sem otimizações, facilitando a leitura no depurador:
 
 ```sh
 make -C native clean
 make -C native CFLAGS='-O0 -g3 -std=c11 -Wall -Wextra -Wpedantic'
-YT_INBOX_HOME="$PWD/native-demo" gdb --args ./native/build/yt-inbox-c list
+YT_INBOX_HOME="$PWD/native-demo" gdb --args ./native/build/yt-inbox-c watched VIDEO_ID
 ```
 
-No GDB: `break set_status`, `run`, `next`, `step`, `print` e `backtrace` permitem
-seguir a execução. `make -C native sanitize` compila com AddressSanitizer e
-UndefinedBehaviorSanitizer e executa os testes. O Python é usado nos testes para
-comparar os resultados com a implementação anterior; não é chamado pelo núcleo C.
+Substitui `VIDEO_ID` por um vídeo do perfil de estudo. No GDB, escreve
+`break set_status`, depois `run`; `next` avança uma linha e `print ids[0]`
+mostra o identificador recebido. `make test` executa os testes do núcleo em C;
+`make test-gui` testa a janela numa sessão gráfica e `make test-mpv` testa o
+leitor real com um vídeo gerado localmente. `make sanitize` volta a compilar com
+AddressSanitizer e UndefinedBehaviorSanitizer. Nenhum destes testes usa Python.
 
 ## Exercícios pequenos
 

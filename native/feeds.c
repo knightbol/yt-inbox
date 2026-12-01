@@ -803,7 +803,7 @@ done:
     close(lock);
     if (!interrupted) {
         sync_kick(a);
-        if (notify && notify_digest(a, false))
+        if (notify && launch_notification(a))
             result = -1;
     }
     return result;
